@@ -1,6 +1,7 @@
 static const void *g_model_host_base;
 static const char *g_model_device_base;
 static uint64_t g_model_registered_size;
+static int g_model_unified_registered = 0;  /* DS4_HIP_UNIFIED_WEIGHTS: whole mmap registered + coarse-grained */
 static int g_model_device_owned;
 static int g_model_range_mapping_supported = 1;
 static int g_model_fd = -1;
@@ -268,6 +269,13 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
     if (bytes == 0) return cuda_model_ptr(model_map, offset);
     if (cuda_model_image_owned(model_map)) return cuda_model_ptr(model_map, offset);
 
+    /* Unified weights: the whole mmap is registered for device access and marked
+     * coarse-grained, so every weight read goes through one cached device pointer
+     * instead of per-range fine-grained (uncached/coherent) host registrations. */
+    if (g_model_unified_registered && model_map == g_model_host_base && g_model_device_base) {
+        return g_model_device_base + offset;
+    }
+
     if (model_map != g_model_host_base) {
         return cuda_model_range_copy_uncached(model_map, offset, bytes, what);
     }
@@ -358,6 +366,9 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
 static int cuda_model_range_is_cached(const void *model_map, uint64_t offset, uint64_t bytes) {
     if (bytes == 0) return 1;
     if (cuda_model_image_owned(model_map)) return 1;
+    /* Unified weights: the whole mmap is registered + coarse-grained, so every
+     * range is device-resident without per-range bookkeeping. */
+    if (g_model_unified_registered && model_map == g_model_host_base) return 1;
 
     const uint64_t end = offset + bytes;
     if (end < offset) return 0;
@@ -1471,6 +1482,21 @@ extern "C" int ds4_gpu_end_commands(void) {
 }
 extern "C" int ds4_gpu_synchronize(void) { return cuda_ok(cudaDeviceSynchronize(), "synchronize"); }
 
+/* Unified-memory (APU) weight residency: on gfx1151 / Strix Halo the model mmap
+ * already lives in the LPDDR5X the GPU shares coherently, so chunk-copying 80+ GiB
+ * into a "device" arena duplicates the same physical RAM and wastes startup time.
+ * With DS4_HIP_UNIFIED_WEIGHTS set we register the mmap for device access, mark it
+ * coarse-grained (so GPU reads are cached at full bandwidth), and skip every copy.
+ * Default off keeps the discrete/CUDA and copy-mode behavior unchanged. */
+static int cuda_unified_weights(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = (cuda_env_present(getenv("DS4_HIP_UNIFIED_WEIGHTS")) ||
+                  cuda_env_present(getenv("DS4_CUDA_UNIFIED_WEIGHTS"))) ? 1 : 0;
+    }
+    return cached;
+}
+
 extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size) {
     if (!model_map || model_size == 0) return 0;
     if (g_model_host_base == model_map && g_model_registered_size == model_size) return 1;
@@ -1490,6 +1516,42 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
         g_model_fd_host_base = model_map;
     }
 
+    g_model_unified_registered = 0;
+    if (cuda_unified_weights()) {
+        cudaError_t err = cudaHostRegister((void *)model_map, (size_t)model_size,
+                                           cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+        if (err == cudaSuccess || err == (cudaError_t)hipErrorHostMemoryAlreadyRegistered) {
+            void *dev = NULL;
+            if (cudaHostGetDevicePointer(&dev, (void *)model_map, 0) == cudaSuccess && dev) {
+                g_model_device_base = (const char *)dev;
+                g_model_unified_registered = 1;
+#ifdef __HIP_PLATFORM_AMD__
+                int adv_dev = 0;
+                if (cudaGetDevice(&adv_dev) != cudaSuccess) { adv_dev = 0; (void)cudaGetLastError(); }
+                /* Coarse-grain the read-only weight mapping so the APU caches GPU
+                 * reads at full LPDDR5X bandwidth instead of fine-grain uncached
+                 * coherent access. */
+                hipError_t adv = hipMemAdvise((void *)model_map, (size_t)model_size,
+                                              hipMemAdviseSetCoarseGrain, adv_dev);
+                if (adv != hipSuccess) {
+                    fprintf(stderr, DS4_GPU_LOG_PREFIX "unified weights coarse-grain advise skipped: %s\n",
+                            hipGetErrorString(adv));
+                    (void)hipGetLastError();
+                }
+#endif
+                fprintf(stderr, DS4_GPU_LOG_PREFIX "registered %.2f GiB model mapping for device access (unified/coarse-grain)\n",
+                        (double)model_size / 1073741824.0);
+                return 1;
+            }
+            (void)cudaGetLastError();
+            fprintf(stderr, DS4_GPU_LOG_PREFIX "unified weights device pointer lookup failed; falling back to copy\n");
+        } else {
+            (void)cudaGetLastError();
+            fprintf(stderr, DS4_GPU_LOG_PREFIX "unified weights host-register failed (%s); falling back to copy\n",
+                    cudaGetErrorString(err));
+        }
+    }
+
     /* Strix Halo uses the staged full-copy path in ds4_gpu_set_model_map_range().
      * Avoid host-registering the mmap here: that would make the staged copier
      * believe the model is already device-resident. */
@@ -1499,6 +1561,7 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
 extern "C" int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, uint64_t max_tensor_bytes) {
     (void)max_tensor_bytes;
     if (!ds4_gpu_set_model_map(model_map, model_size)) return 0;
+    if (cuda_unified_weights() && g_model_unified_registered) return 1;
     return cuda_model_copy_chunked(model_map, model_size, map_offset, map_size);
 }
 
@@ -1526,6 +1589,7 @@ extern "C" int ds4_gpu_set_model_map_spans(
         if (end > max_end) max_end = end;
     }
     if (!ds4_gpu_set_model_map(model_map, model_size)) return 0;
+    if (cuda_unified_weights() && g_model_unified_registered) return 1;
     return cuda_model_copy_chunked(model_map, model_size, min_offset, max_end - min_offset);
 }
 
